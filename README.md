@@ -1,10 +1,10 @@
-# AI Mineplayer Bot 🤖🎮
+# AI Mineplayer Bot 
 
 A fully autonomous, survival-capable Minecraft bot powered by a **LangGraph State Graph (LangChain)** cognition architecture and **Mineplayer**. The bot makes high-level choices dynamically using a pluggable LLM backend (OpenAI, Anthropic, Gemini, Ollama, Codex) and executes physical actions in the world through a robust, timeout-safe toolset.
 
 ---
 
-## 🗺️ System Component Architecture
+##  System Component Architecture
 
 ```mermaid
 graph TD
@@ -21,15 +21,15 @@ graph TD
 
 ---
 
-## ✨ Key Features
+##  Key Features
 
-### 🧠 1. LangGraph Cognition System
+###  1. LangGraph Cognition System
 *   **Sensor-Cognition-Action Loop**: Cycles every 3 seconds to feed live game data into the LLM and receive action plans.
 *   **Survival-Progress Tier System**: Analyzes inventory to determine the bot's current stage (`BRAND_NEW` → `HAS_STONE_TOOLS` → `CAN_SMELT` → `HAS_IRON` → `IRON_AGE` → `DIAMOND_AGE`) and adjusts prompts dynamically so the LLM doesn't repeat completed steps.
 *   **Multi-Step Chaining**: Loops back from actions to cognition up to 3 times per cycle, allowing chained plans (e.g. *chop wood* → *craft planks* → *craft table*) in a single heartbeat.
 *   **Pluggable LLM Providers**: Built-in support for **OpenAI** (GPT-4o), **Anthropic** (Claude 3.5 Sonnet), **Google Gemini**, local **Ollama** (Llama 3), and custom **Codex** models.
 
-### 🛡️ 2. Physics-Tick Survival Instincts
+###  2. Physics-Tick Survival Instincts
 *   **Tactical Shield Blocking**: Automatically equips shields to the off-hand and blocks incoming melee and ranged attacks from hostiles within 5 blocks.
 *   **Creeper Evasion**: Detects creepers within 6 blocks and runs backward immediately rather than attacking.
 *   **Low-Health Fleeing**: If health drops below 8 half-hearts, cancels active goals and sprints away from hostiles to a safe location.
@@ -37,7 +37,7 @@ graph TD
 *   **High-Saturation Feeding**: Automatically eats food when hungry, prioritizing high-saturation food items (cooked beef/porkchops) over low-value items.
 *   **Dynamic Threat Scan**: Expands scan range to 20 blocks when unarmed or low on health to flee ranged snipers (skeletons) before they can hit.
 
-### 🛠️ 3. Robust Action Toolset (18 Tools)
+###  3. Robust Action Toolset (18 Tools)
 *   **`gather_and_craft_tools`**: A complete tool chain pipeline that gathers logs, drafts planks/sticks, crafts tables, and upgrades pickaxes.
 *   **`gather_resources`**: Collects exposed ores using `findExposedBlocks()` to avoid pathfinding errors, with a built-in *strip-mine fallback* to dig through stone layers to find buried ores.
 *   **`mine_down`**: Digs a vertical shaft straight down (stopping at bedrock or cavern air to prevent falls) to find deep coal, iron, or diamonds.
@@ -45,7 +45,7 @@ graph TD
 *   **Dynamic Biomes**: Automatically resolves logs/stems and planks dynamically across all vanilla biomes (including savanna, jungle, and Nether).
 *   **Straight-Line Exploration**: Supports `explore_world` with specific cardinal directions (North, South, East, West) and distances up to 50 blocks.
 
-### ⏱️ 4. Multi-Layer Anti-Stuck Safety Nets
+###  4. Multi-Layer Anti-Stuck Safety Nets
 *   **Per-Action Timeouts**: Renders all hangable Mineplayer actions timeout-safe (e.g., `collectBlock` capped at 15s, `pathfinder` at 12s, `craft` at 10s).
 *   **Non-Blocking `cancelTask`**: Wraps the collectBlock cancel routine in a 1-second timeout to prevent the bot from locking up when collections fail.
 *   **Stuck Watchdog**: Force-stops the pathfinder if the bot has been walking but remains in a 1-block area for more than 5 seconds.
@@ -53,7 +53,7 @@ graph TD
 *   **Cycle Budget (45s)**: Places a hard wall-clock cap on the overall graph execution before force-clearing controls.
 *   **Consecutive-Failure Kill Switch**: Skips tools that fail 2+ times consecutively to prevent burning tokens on unreachable targets.
 
-### 💬 5. Humanized Chat Interaction
+###  5. Humanized Chat Interaction
 *   **Typing Simulation**: Delays chat responses based on word count (~55ms/word, max 3.5s) to look like a real player typing.
 *   **Multi-Line Splitting**: Automatically splits long bot messages into separate readable lines.
 *   **Proactive Chat Events**: Greets joining players by name and reacts to taking significant damage (with a 20s cooldown to prevent spam).
@@ -61,7 +61,7 @@ graph TD
 
 ---
 
-## 📂 Project Structure
+##  Project Structure
 
 ```
 ├── bots/
@@ -85,7 +85,7 @@ graph TD
 
 ---
 
-## 🚀 Setup & Execution
+##  Setup & Execution
 
 ### Prerequisites
 *   **Node.js**: v18.x or higher
