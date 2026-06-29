@@ -1,6 +1,6 @@
-# AI Mineflayer Bot 🤖🎮
+# AI Mineplayer Bot 🤖🎮
 
-A fully autonomous, survival-capable Minecraft bot powered by a **LangGraph State Graph (LangChain)** cognition architecture and **Mineflayer**. The bot makes high-level choices dynamically using a pluggable LLM backend (OpenAI, Anthropic, Gemini, Ollama, Codex) and executes physical actions in the world through a robust, timeout-safe toolset.
+A fully autonomous, survival-capable Minecraft bot powered by a **LangGraph State Graph (LangChain)** cognition architecture and **Mineplayer**. The bot makes high-level choices dynamically using a pluggable LLM backend (OpenAI, Anthropic, Gemini, Ollama, Codex) and executes physical actions in the world through a robust, timeout-safe toolset.
 
 ---
 
@@ -8,7 +8,7 @@ A fully autonomous, survival-capable Minecraft bot powered by a **LangGraph Stat
 
 ```mermaid
 graph TD
-    A[Minecraft Server] <-->|Mineflayer API| B[bot.js]
+    A[Minecraft Server] <-->|Mineplayer API| B[bot.js]
     B -->|autonomyTick / 3s| C[compiledGraph]
     C -->|sensorNode| D[Gathers Health, Inventory, Position, Time, Biome, Tier]
     D -->|cognitionNode| E[LLM Provider + 20s timeout]
@@ -46,7 +46,7 @@ graph TD
 *   **Straight-Line Exploration**: Supports `explore_world` with specific cardinal directions (North, South, East, West) and distances up to 50 blocks.
 
 ### ⏱️ 4. Multi-Layer Anti-Stuck Safety Nets
-*   **Per-Action Timeouts**: Renders all hangable Mineflayer actions timeout-safe (e.g., `collectBlock` capped at 15s, `pathfinder` at 12s, `craft` at 10s).
+*   **Per-Action Timeouts**: Renders all hangable Mineplayer actions timeout-safe (e.g., `collectBlock` capped at 15s, `pathfinder` at 12s, `craft` at 10s).
 *   **Non-Blocking `cancelTask`**: Wraps the collectBlock cancel routine in a 1-second timeout to prevent the bot from locking up when collections fail.
 *   **Stuck Watchdog**: Force-stops the pathfinder if the bot has been walking but remains in a 1-block area for more than 5 seconds.
 *   **LLM Timeout (20s)**: Renders the graph immune to hung API providers by returning a fallback cognition step.
@@ -72,11 +72,11 @@ graph TD
 │   └── DEVELOPMENT.md        # Debugging log and optimization milestones
 ├── src/
 │   ├── providers/            # Pluggable LLM provider drivers
-│   ├── bot.js                # Core Mineflayer startup, watchdogs, and events
+│   ├── bot.js                # Core Mineplayer startup, watchdogs, and events
 │   ├── config.js             # Centralized settings and timers
 │   ├── graph.js              # LangGraph compilation and cognition prompts
 │   ├── memory.js             # Memory read/write wrapper
-│   ├── tools.js              # 18 custom Mineflayer tools
+│   ├── tools.js              # 18 custom Mineplayer tools
 │   └── util.js               # Promise races and helper functions
 ├── .env.example              # Template for API keys and configuration
 ├── package.json              # Project scripts and dependencies
@@ -95,7 +95,7 @@ graph TD
 Clone the repository and install npm packages:
 ```bash
 git clone <your-repository-url>
-cd ai-mineflayer-bot
+cd ai-Mineplayer-bot
 npm install
 ```
 
