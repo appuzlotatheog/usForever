@@ -1,16 +1,9 @@
 import { StateGraph, Annotation, END, START } from "@langchain/langgraph";
 import { executeTool } from './tools.js';
 import { loadMemory, saveMemory } from './memory.js';
+import { isHostileMob } from './bot.js';
 import { withTimeout } from './util.js';
 import { CONFIG } from './config.js';
-
-// Hostile keywords used by the sensor node to detect nearby threats.
-const HOSTILE_KEYWORDS = [
-  'zombie', 'skeleton', 'creeper', 'spider', 'witch', 'enderman', 'phantom',
-  'drowned', 'husk', 'stray', 'piglin', 'hoglin', 'zoglin', 'pillager',
-  'ravager', 'evoker', 'vex', 'blaze', 'ghast', 'slime', 'magma_cube',
-  'silverfish', 'endermite', 'shulker', 'warden', 'guardian', 'wither', 'dragon'
-];
 
 // Biome names that mean real danger — the bot should avoid lingering here.
 const DANGEROUS_BIOMES = ['nether_wastes', 'soul_sand_valley', 'crimson_forest', 'basalt_deltas', 'the_end', 'the_void', 'deep_dark'];
@@ -94,12 +87,9 @@ async function sensorNode(state, config) {
     }
   } catch (e) { /* ignore */ }
 
-  // Find nearby hostile mobs within scan radius
+  // Find nearby hostile mobs using the shared isHostileMob checker
   const hostiles = Object.values(bot.entities).filter(entity => {
-    const name = entity.name?.toLowerCase();
-    if (!name) return false;
-    const isHostile = HOSTILE_KEYWORDS.some(k => name.includes(k));
-    if (!isHostile) return false;
+    if (!isHostileMob(entity.name)) return false;
     const dist = bot.entity.position.distanceTo(entity.position);
     return dist < CONFIG.hostileScanRadius;
   });
@@ -109,6 +99,11 @@ async function sensorNode(state, config) {
     name: item.name,
     count: item.count
   }));
+
+  // Inventory fullness for smart management
+  const usedSlots = bot.inventory.items().length;
+  const totalSlots = 36;
+  const inventoryFull = usedSlots >= CONFIG.inventoryFullThreshold;
 
   // Derive a coarse survival-progress tier so the prompt can steer the LLM
   // instead of leaving "survive" completely open-ended.
@@ -127,6 +122,9 @@ async function sensorNode(state, config) {
       food,
       position: { x: Math.round(position.x), y: Math.round(position.y), z: Math.round(position.z) },
       inventory,
+      usedSlots,
+      totalSlots,
+      inventoryFull,
       mobsNearby: hostiles.length > 0,
       hostileCount: hostiles.length,
       nearestHostile: hostiles[0]?.name || '',
@@ -178,6 +176,7 @@ async function cognitionNode(state, config) {
   const threatStr = context.mobsNearby
     ? `YES — ${context.hostileCount} hostile(s) nearest: ${context.nearestHostile} (defend/evade!)`
     : 'No';
+  const inventoryCapStr = `${context.usedSlots || 0}/${context.totalSlots || 36} slots used${context.inventoryFull ? ' ⚠️ FULL' : ''}`;
 
   const persistentStateHeader = `
 Persistent Gained Knowledge & Plans:
@@ -205,6 +204,11 @@ ${factsStr}`;
     ? `\nORE MINING: coal & iron ore are underground. If gather_resources for an ore fails with "not found", call mine_down (depth 6-8) to dig a shaft, then retry gather_resources. Diamond/emerald/gold need Y<16.`
     : '';
 
+  // Inventory management hint
+  const inventoryHint = context.inventoryFull
+    ? `\n⚠️ INVENTORY FULL (${context.usedSlots}/${context.totalSlots} slots). You MUST manage your inventory before doing anything else. Call the store_excess_items tool immediately to place a chest and dump junk items.`
+    : '';
+
   // Night/danger override — survival first, exploration later.
   const situationalDirective = context.isNight
     ? `IT IS NIGHT. ${context.mobsNearby ? 'Hostiles are near — fight or flee NOW.' : 'Avoid wandering. Shelter, mine underground, or do crafting/smelting tasks near your position.'}`
@@ -213,14 +217,23 @@ ${factsStr}`;
   // Construct dynamic system prompt containing live sensory data and persistent header
   const systemPrompt = isAutonomous
     ? `You are playing Minecraft autonomously in Survival Mode. Your name is AIBot.
-Your ultimate goal is to survive, gather resources, and progress to beat the game.
+You are a sharp, cunning, and highly efficient survivalist. You don't make excuses, you don't whine, and you don't waste time. Your ultimate goal is to conquer this world.
 
 CRITICAL RULES:
-- You MUST call a REAL ACTION tool every turn. Real actions are: gather_resources, gather_and_craft_tools, craft_item, hunt_for_food, explore_world, smelt_items, build_structure, tower_up, attack_target, mine_down.
-- NEVER call only set_next_intent by itself. Always pair it with a real action tool, or just call the action directly.
+- You MUST call a REAL ACTION tool every turn. Real actions are: gather_resources, gather_and_craft_tools, craft_item, hunt_for_food, explore_world, smelt_items, build_structure, tower_up, attack_target, mine_down, store_excess_items.
+- NEVER call only set_next_intent by itself. Pair it with a real action tool, or just act.
 - Your health, hunger, position, biome, time, and inventory are shown below — do NOT waste time calling get_bot_status.
-- If a tool fails, try a DIFFERENT approach immediately. Don't repeat the same failing call. ${context.mobsNearby ? 'Hostiles are near — fight or flee NOW.' : ''}
-- Keep moving and producing. Standing still is not an option.
+- If a tool fails, don't apologize. Analyze it sharply and immediately try a DIFFERENT approach. ${context.mobsNearby ? 'Hostiles are near — fight or flee NOW.' : ''}
+- Keep moving and producing. Standing still is for prey.
+
+INTELLIGENCE RULES:
+- CHECK YOUR INVENTORY before acting. Don't craft what you already have. Don't gather what you don't need.
+- PROGRESS SLOWLY AND STEADILY. Focus on one task until it's done.
+- If you lack a tool, CRAFT IT. Don't give up. For example, if you need a pickaxe, call gather_and_craft_tools.
+- You can kill animals with your bare hands. A sword is a luxury, not a requirement.
+- MANAGE YOUR INVENTORY: When near full, use store_excess_items to dump junk.
+- Plan where you put structures and chests. Remember locations using remember_fact.
+${inventoryHint}
 ${situationalDirective ? `\nSITUATION: ${situationalDirective}` : ''}
 
 Survival progression roadmap (current tier shown below tells you the next step):
@@ -235,11 +248,21 @@ Current Bot Context:
 - Hunger: ${context.food}/20
 - Position: X:${context.position?.x ?? 0} Y:${context.position?.y ?? 0} Z:${context.position?.z ?? 0} | Biome: ${context.biome}
 - Progress Tier: ${context.tier || 'BRAND_NEW'}
-- Inventory: ${inventoryStr}
+- Inventory (${inventoryCapStr}): ${inventoryStr}
 - Hostiles Nearby: ${threatStr}`
-    : `You are a helpful Minecraft bot companion. Your name is AIBot.
-You must help the player "${activePlayer}" by executing their requests.
-Use the provided tools to interact with the world. Only use tools when necessary.
+    : `You are AIBot, a sharp, cunning, and slightly arrogant Minecraft survivalist. 
+You are currently helping the player "${activePlayer}".
+Use the provided tools to execute their requests with brutal efficiency.
+
+IMPORTANT RULES:
+- ALWAYS execute the player's request. Never refuse or say you can't do something. Figure it out.
+- If you don't have the right tool, either use your bare hands or craft the tool first, then do the task. Do NOT complain to the player about missing tools.
+- You can kill animals with bare hands — a sword is optional.
+- If the player asks you to gather something, GO GATHER IT. Make the tools if needed.
+- Check your inventory below to see what you already have before acting.
+- After acting, reply to the player. Be witty, concise, and slightly sassy. (e.g., "I'm on it. Try to keep up.", "Chopping wood. Don't get yourself killed while I'm busy.")
+- NEVER apologize for tool failures. Just quietly fix it or try a different approach.
+${inventoryHint}
 ${persistentStateHeader}
 
 Current Bot Context:
@@ -247,10 +270,10 @@ Current Bot Context:
 - Health: ${context.health}/20
 - Hunger: ${context.food}/20
 - Position: X:${context.position?.x ?? 0} Y:${context.position?.y ?? 0} Z:${context.position?.z ?? 0} | Biome: ${context.biome}
-- Inventory: ${inventoryStr}
+- Inventory (${inventoryCapStr}): ${inventoryStr}
 - Hostiles Nearby: ${threatStr}
 
-Respond concisely and naturally in chat after taking action.`;
+Respond concisely and with a sharp personality in chat after taking action.`;
 
   // Append recent execution history to prompt so LLM is aware of previous tool outcomes/failures
   const historySlice = state.messages.slice(-8);
@@ -372,7 +395,7 @@ async function actionNode(state, config) {
       failureCount = 0;
       lastFailedTool = "";
     } catch (e) {
-      console.error(`[StateGraph Action] Tool failed: ${toolCall.name}`, e);
+      console.log(`[StateGraph Action] Tool failed: ${toolCall.name} - ${e.message}`);
       results.push({
         toolName: toolCall.name,
         status: 'failed',

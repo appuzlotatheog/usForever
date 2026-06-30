@@ -42,10 +42,12 @@ export const CONFIG = {
   // --- Survival thresholds ---
   eatBelow: 15,
   fleeBelowHealth: 8,
+  criticalHealth: 8,         // flee even during active tool execution below this HP
   hostileScanRadius: 15,
   hostileEngageRadius: 12,
   shieldBlockRadius: 5,
   creeperEvadeRadius: 6,
+  inventoryFullThreshold: 32, // consider inventory "full" when this many slots are used (of 36)
 
   // --- Loop safety ---
   maxConsecutiveFailures: 2, // end the cycle after this many failures of the same tool

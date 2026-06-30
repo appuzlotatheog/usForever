@@ -1,44 +1,32 @@
 import mineflayer from 'mineflayer';
 import pathfinderPkg from 'mineflayer-pathfinder';
+import pkgVec from 'vec3';
 import collectblockPkg from 'mineflayer-collectblock';
 import pvpPkg from 'mineflayer-pvp';
 import dotenv from 'dotenv';
 
 const { pathfinder, Movements, goals } = pathfinderPkg;
+const { Vec3 } = pkgVec;
 const { plugin: collectblock } = collectblockPkg;
 const { plugin: pvp } = pvpPkg;
 import { getProvider } from './providers/index.js';
-import { compiledGraph } from './graph.js';
-import { loadMemory, saveMemory } from './memory.js';
 import { CONFIG } from './config.js';
 import { sleep, chunkMessage } from './util.js';
+import { LocalSurvivalEngine } from './engine.js';
 
 dotenv.config();
 
 let bot;
+let engine;
 let isReconnecting = false;
-
-// Initialize AI Provider
 const aiProvider = getProvider(process.env.AI_PROVIDER || 'openai');
 
-// Persistent state for our LangGraph agent
-let graphState = loadMemory();
-
 let heartbeatInterval;
-let autonomyTimeout;
-let isAgentRunning = false;
 let isFleeing = false;
 let lastPositions = [];
 
-function scheduleNextAutonomy(delayMs) {
-  if (autonomyTimeout) clearTimeout(autonomyTimeout);
-  if (!bot || isReconnecting) return;
-  autonomyTimeout = setTimeout(runAutonomyCycle, delayMs);
-}
-
 // --- Humanization / chat state ---
 let lastChatAt = 0;          // throttle proactive event chat
-let wasSprinting = false;    // edge-triggered sprint toggle
 
 /**
  * Humanized chat: respects a cooldown so the bot doesn't spam, and simulates
@@ -60,13 +48,16 @@ async function humanChat(message, { force = false } = {}) {
   }
 }
 
+// ---------------------------------------------------------------------------
+// Bot initialization
+// ---------------------------------------------------------------------------
+
 function initBot() {
   if (isReconnecting) return;
 
   console.log('[Bot] Connecting to server...');
 
   if (heartbeatInterval) clearInterval(heartbeatInterval);
-  if (autonomyTimeout) clearTimeout(autonomyTimeout);
 
   if (bot) {
     try {
@@ -74,6 +65,7 @@ function initBot() {
       bot.quit();
     } catch (e) {}
   }
+
 
   bot = mineflayer.createBot({
     host: CONFIG.host,
@@ -90,13 +82,24 @@ function initBot() {
   bindBotChat();
   bindBotLifecycle();
 
-  bot.once('spawn', () => {
-    console.log(`[Bot] Spawned as ${bot.username}`);
+  // Fast 20 TPS FSM Loop
+  bot.on('physicsTick', async () => {
+    try {
+       if (engine) await engine.tick();
+    } catch (e) {}
+  });
+
+  bot.on('spawn', () => {
+    console.log('[Bot] Spawned as Companion');
+    engine = new LocalSurvivalEngine(bot);
+    global.engine = engine;
+    isReconnecting = false;
     bot.chat(`Hello! I'm powered by ${process.env.AI_PROVIDER || 'openai'} and ready to help!`);
 
     // Initialize and configure pathfinder movements with safety parameters
     const defaultMovements = new Movements(bot);
-    defaultMovements.canDig = false; // Disable digging by default on surface exploration
+    defaultMovements.canDig = true; // Enable digging so it can clear terrain obstacles
+    defaultMovements.allowFreeClearance = true;
     defaultMovements.allow1by1tunnels = false;
     defaultMovements.liquidCost = 25;
     defaultMovements.canWalkOnWater = true;
@@ -109,171 +112,89 @@ function initBot() {
       originalStop.call(bot.pathfinder);
     };
 
-  // Look directly at the center of the block being broken
-  bot.on('digging', (block) => {
-    bot.lookAt(block.position.offset(0.5, 0.5, 0.5));
-  });
+    // Look directly at the center of the block being broken
+    bot.on('digging', (block) => {
+      bot.lookAt(block.position.offset(0.5, 0.5, 0.5));
+    });
 
-  // Track when pathfinding starts/ends so a stuck path can be force-stopped.
-  bot.on('path_update', () => { bot.pathStartedAt = bot.pathStartedAt || Date.now(); });
-  bot.on('goal_reached', () => { bot.pathStartedAt = 0; });
-  bot.on('goal_updated', (g) => { bot.pathStartedAt = g ? Date.now() : 0; });
+    // Track when pathfinding starts/ends so a stuck path can be force-stopped.
+    bot.on('path_update', () => { bot.pathStartedAt = bot.pathStartedAt || Date.now(); });
+    bot.on('goal_reached', () => { bot.pathStartedAt = 0; });
+    bot.on('goal_updated', (g) => { bot.pathStartedAt = g ? Date.now() : 0; });
 
-  // Swim when in liquids, and sprint when pathfinding forward on land
-  let wasInLiquid = false;
-  let lastWatchdogPos = null;
-  let lastWatchdogTime = 0;
+    // Swim when in liquids (no random sprint toggle — pathfinder handles sprinting)
+    let wasInLiquid = false;
+    let lastWatchdogPos = null;
+    let lastWatchdogTime = 0;
 
-  bot.on('physicsTick', () => {
-    const inLiquid = bot.entity.isInWater || bot.entity.isInLava;
-    if (inLiquid) {
-      bot.setControlState('jump', true);
-      wasInLiquid = true;
-    } else if (wasInLiquid) {
-      bot.setControlState('jump', false);
-      wasInLiquid = false;
-    }
+    bot.on('physicsTick', () => {
+      const inLiquid = bot.entity.isInWater || bot.entity.isInLava;
+      if (inLiquid) {
+        bot.setControlState('jump', true);
+        wasInLiquid = true;
+      } else if (wasInLiquid) {
+        bot.setControlState('jump', false);
+        wasInLiquid = false;
+      }
 
-    // Edge-triggered sprint: only toggle the control state on a real transition,
-    // so we don't fight the pathfinder every tick.
-    const wantSprint = bot.controlState.forward && !bot.entity.isInWater;
-    if (wantSprint !== wasSprinting) {
-      bot.setControlState('sprint', wantSprint);
-      wasSprinting = wantSprint;
-    }
-
-    // Watchdog: if pathfinding is active, check if the bot is making progress.
-    // If the bot has been stuck in the exact same 1-block area for 5 seconds, force-stop it.
-    if (bot.pathStartedAt && bot.pathfinder.isMoving()) {
-      const now = Date.now();
-      const pos = bot.entity.position;
-      if (!lastWatchdogPos || pos.distanceTo(lastWatchdogPos) > 1.0) {
-        lastWatchdogPos = pos.clone();
-        lastWatchdogTime = now;
-      } else if (now - lastWatchdogTime > 5000) {
-        console.log('[Watchdog] Pathfinder stuck in same spot for 5s — force-stopping.');
-        try { bot.pathfinder.stop(); } catch (e) {}
-        bot.pathStartedAt = 0;
+      // Watchdog: if pathfinding is active, check if the bot is making progress.
+      // If the bot has been stuck in the exact same 1-block area for 5 seconds, force-stop it.
+      if (bot.pathStartedAt && bot.pathfinder.isMoving()) {
+        const now = Date.now();
+        const pos = bot.entity.position;
+        if (!lastWatchdogPos || pos.distanceTo(lastWatchdogPos) > 1.0) {
+          lastWatchdogPos = pos.clone();
+          lastWatchdogTime = now;
+        } else if (now - lastWatchdogTime > 5000) {
+          console.log('[Watchdog] Pathfinder stuck in same spot for 5s — force-stopping.');
+          try { bot.pathfinder.stop(); } catch (e) {}
+          bot.pathStartedAt = 0;
+          lastWatchdogPos = null;
+        }
+      } else {
         lastWatchdogPos = null;
       }
-    } else {
-      lastWatchdogPos = null;
-    }
-  });
+    });
 
-  // --- Proactive, event-driven chat (feels alive) ---
-  bot.on('playerJoined', (player) => {
-    if (player && player.username && player.username !== bot.username) {
-      humanChat(`Hey ${player.username}! Good to see you.`, { force: true });
-    }
-  });
+    // --- Proactive, event-driven chat (feels alive) ---
+    bot.on('playerJoined', (player) => {
+      if (player && player.username && player.username !== bot.username) {
+        humanChat(`Hey ${player.username}! Good to see you.`, { force: true });
+      }
+    });
 
-  bot.on('healthChange', (oldHealth, newHealth) => {
-    if (newHealth < oldHealth && oldHealth - newHealth >= 3) {
-      const lines = ['Ouch!', 'That hurt!', 'Watch out!', 'I took a hit!'];
-      humanChat(lines[Math.floor(Math.random() * lines.length)]);
-    }
-  });
+    bot.on('healthChange', (oldHealth, newHealth) => {
+      if (newHealth < oldHealth && oldHealth - newHealth >= 3) {
+        const lines = ['Ouch!', 'That hurt!', 'Watch out!', 'I took a hit!'];
+        humanChat(lines[Math.floor(Math.random() * lines.length)]);
+      }
+    });
 
-    // Start the player behavior heartbeat loop
+    // Maintenance Loop (Armor, Eating)
     heartbeatInterval = setInterval(async () => {
       try {
-        // 1. Auto-equip armor (prepper behavior)
         autoEquipArmor();
 
         // 2. Auto-Eating — prefer high-saturation food
         if (bot.food < CONFIG.eatBelow) {
           const food = pickBestFood();
           if (food) {
-            console.log(`[Heartbeat] Hunger low (${bot.food}/20). Eating ${food.name}`);
+            console.log(`[Maintenance] Hunger low (${bot.food}/20). Eating ${food.name}`);
             await bot.equip(food, 'hand');
             try { await bot.consume(); } catch (e) { /* already eating? */ }
           }
         }
-
-        // 3. Autonomous Threat Checks & Self-Defense (Shield & Fleeing instincts)
-        const shield = bot.inventory.items().find(i => i.name === 'shield');
-        if (shield && !bot.inventory.slots[45]) {
-          console.log('[Heartbeat] Auto-equipping shield to off-hand...');
-          await bot.equip(shield, 'off-hand');
-        }
-
-        const weapon = pickBestWeapon();
-        const detectRadius = (bot.health < CONFIG.fleeBelowHealth || !weapon) ? 20 : CONFIG.hostileEngageRadius;
-        const hostiles = findHostiles(detectRadius);
-        if (hostiles.length > 0) {
-          const target = hostiles[0];
-          const dist = bot.entity.position.distanceTo(target.position);
-
-          if (bot.health < CONFIG.fleeBelowHealth) {
-            console.log(`[Heartbeat] Health low (${bot.health}/20)! Fleeing from: ${target.name}`);
-            fleeFrom(target);
-          } else if (!weapon) {
-            console.log(`[Heartbeat] No weapons to fight! Fleeing from: ${target.name}`);
-            fleeFrom(target);
-          } else if (target.name?.toLowerCase() === 'creeper' && dist < CONFIG.creeperEvadeRadius) {
-            // Creepers: don't charge — back off. Charging a creeper = death.
-            console.log('[Heartbeat] Creeper close — evading instead of charging.');
-            fleeFrom(target, { soft: true });
-          } else if (dist <= CONFIG.hostileEngageRadius) {
-            const shouldBlock = shield && ['skeleton', 'creeper', 'zombie', 'stray', 'drowned'].includes(target.name?.toLowerCase()) && dist < CONFIG.shieldBlockRadius;
-            if (shouldBlock) {
-              bot.activateItem(true); // Raise off-hand shield
-            } else {
-              bot.deactivateItem(); // Lower shield
-            }
-
-            console.log(`[Heartbeat] Threat detected! Engaging: ${target.name}`);
-            await bot.equip(weapon, 'hand');
-            bot.pvp.attack(target);
-          }
-        } else {
-          bot.deactivateItem(); // Lower shield
-          if (bot.pvp.target) bot.pvp.stop();
-        }
-
-        // 4. Realistic Idle Look Movements
-        if (bot.targetDigBlock) return;
-        if (Math.random() < 0.08 && (!bot.pathfinder || !bot.pathfinder.isMoving())) {
-          const nearestPlayer = bot.nearestEntity(entity => entity.type === 'player');
-          if (nearestPlayer && bot.entity.position.distanceTo(nearestPlayer.position) < 16) {
-            bot.lookAt(nearestPlayer.position.offset(0, 1.6, 0));
-          } else {
-            const currentYaw = bot.entity.yaw;
-            const targetYaw = currentYaw + (Math.random() - 0.5) * 1.5;
-            const targetPitch = (Math.random() - 0.5) * 0.4;
-            bot.look(targetYaw, targetPitch);
-          }
-        }
       } catch (err) {
-        console.error('[Heartbeat Error]', err);
+        console.error('[Maintenance Error]', err);
       }
-    }, CONFIG.heartbeatInterval);
+    }, 2000);
 
-    // Start the background Autonomy Loop
-    scheduleNextAutonomy(CONFIG.autonomyInterval);
   });
 }
 
 // ---------------------------------------------------------------------------
 // Helper functions
 // ---------------------------------------------------------------------------
-
-const HOSTILE_KEYWORDS = [
-  'zombie', 'skeleton', 'creeper', 'spider', 'witch', 'enderman', 'phantom',
-  'drowned', 'husk', 'stray', 'piglin', 'hoglin', 'zoglin', 'pillager',
-  'ravager', 'evoker', 'vex', 'blaze', 'ghast', 'slime', 'magma_cube',
-  'silverfish', 'endermite', 'shulker', 'warden', 'guardian', 'wither', 'dragon'
-];
-
-function findHostiles(radius) {
-  return Object.values(bot.entities).filter(entity => {
-    const name = entity.name?.toLowerCase();
-    if (!name) return false;
-    const isHostile = HOSTILE_KEYWORDS.some(k => name.includes(k));
-    return isHostile && bot.entity.position.distanceTo(entity.position) < radius;
-  }).sort((a, b) => bot.entity.position.distanceTo(a.position) - bot.entity.position.distanceTo(b.position));
-}
 
 /** Sprint directly away from a threat. soft = shorter back-off (for creepers). */
 async function fleeFrom(target, { soft = false } = {}) {
@@ -303,6 +224,7 @@ async function fleeFrom(target, { soft = false } = {}) {
       bot.setControlState('forward', true);
       bot.setControlState('sprint', true);
       
+      // Only jump if actually blocked horizontally — no random jumping
       if (bot.entity.isCollidedHorizontally) {
         bot.setControlState('jump', true);
       } else {
@@ -358,83 +280,126 @@ function autoEquipArmor() {
   }
 }
 
-/** The autonomy loop: pulls sensory data, asks the LLM, executes tools. */
-async function runAutonomyCycle() {
-  if (isAgentRunning) return;
-  if (isFleeing) {
-    scheduleNextAutonomy(2000); // Check back in 2 seconds
-    return;
-  }
-  if (bot.pathfinder?.goal) {
-    scheduleNextAutonomy(3000); // Check back in 3 seconds while moving
-    return;
-  }
-
-  console.log('[Autonomy] Bot is idle. Evaluating next survival step...');
-  isAgentRunning = true;
-
-  try {
-    const currentPos = bot.entity.position.clone();
-    lastPositions.push(currentPos);
-    if (lastPositions.length > 5) lastPositions.shift();
-
-    if (lastPositions.length >= 3) {
-      const first = lastPositions[0];
-      const allSame = lastPositions.every(pos => pos.distanceTo(first) < 1.5);
-      if (allSame) {
-        console.log('[Autonomy] Stuck at X:', Math.round(first.x), 'Z:', Math.round(first.z), '- Executing local escape walk...');
-        const randomAngle = Math.random() * Math.PI * 2;
-        await bot.look(randomAngle, 0, true);
-        bot.setControlState('forward', true);
-        bot.setControlState('sprint', true);
+/** Detects if the bot is trapped in a 1x1 hole and escapes. */
+async function escapeHoleInstinct() {
+  if ((engine && engine.isRunning) || isFleeing || bot.pathfinder?.isMoving() || bot.pvp?.target) return;
+  const p = bot.entity.position.floored();
+  
+  // A hole is when all 4 horizontal neighbors at eye/leg level are solid
+  const blocks = [
+    bot.blockAt(p.offset(1, 0, 0)), bot.blockAt(p.offset(-1, 0, 0)),
+    bot.blockAt(p.offset(0, 0, 1)), bot.blockAt(p.offset(0, 0, -1)),
+    bot.blockAt(p.offset(1, 1, 0)), bot.blockAt(p.offset(-1, 1, 0)),
+    bot.blockAt(p.offset(0, 1, 1)), bot.blockAt(p.offset(0, 1, -1))
+  ];
+  
+  const isTrapped = blocks.every(b => b && b.boundingBox === 'block');
+  if (isTrapped) {
+    console.log('[Instinct] Stuck in a 1x1 hole! Executing local escape maneuver...');
+    // Look straight up and jump-place a block (tower up)
+    try {
+      const junk = bot.inventory.items().find(i => ['dirt', 'cobblestone', 'diorite', 'granite', 'andesite', 'netherrack'].includes(i.name));
+      if (junk) {
+        await bot.equip(junk, 'hand');
         bot.setControlState('jump', true);
-        await sleep(2000);
-        bot.setControlState('forward', false);
-        bot.setControlState('sprint', false);
+        await sleep(250);
+        const refBlock = bot.blockAt(bot.entity.position.offset(0, -1, 0));
+        await bot.placeBlock(refBlock, new Vec3(0, 1, 0));
         bot.setControlState('jump', false);
-        
-        lastPositions = [];
-        scheduleNextAutonomy(2000);
-        isAgentRunning = false;
+      } else {
+        // No blocks? Dig a staircase out
+        const target = bot.blockAt(p.offset(1, 1, 0));
+        if (target && target.diggable) {
+          await bot.collectBlock.collect([target]);
+        }
+      }
+    } catch (e) {
+      bot.setControlState('jump', false);
+    }
+  }
+}
+
+/** Local fast-crafting & foraging instincts to bypass LLM latency for basic tasks */
+async function idleInstincts() {
+  if (isAgentRunning || isFleeing || (bot.pathfinder && bot.pathfinder.isMoving())) return;
+  if (bot.pvp.target) return; // don't craft while fighting
+
+  const registry = bot.registry;
+  const items = bot.inventory.items();
+  const has = name => items.some(i => i.name === name);
+
+  // 1. Craft Planks if we have logs but < 8 planks
+  const logBlock = items.find(i => i.name.endsWith('_log') || i.name.endsWith('_stem'));
+  const planks = items.find(i => i.name.endsWith('_planks'));
+  if (logBlock && (!planks || planks.count < 8)) {
+    const plankName = logBlock.name.endsWith('_log') ? logBlock.name.replace('_log', '_planks') : logBlock.name.replace('_stem', '_planks');
+    const recipe = bot.recipesFor(registry.itemsByName[plankName].id, null, 1, null)[0];
+    if (recipe) {
+      console.log(`[AutoCraft] Crafting planks from ${logBlock.name}...`);
+      try { await bot.craft(recipe, 1, null); } catch (e) {}
+      return; 
+    }
+  }
+
+  // 2. Craft Sticks if we have planks but < 4 sticks
+  const sticks = items.find(i => i.name === 'stick');
+  if (planks && planks.count >= 2 && (!sticks || sticks.count < 4)) {
+    const recipe = bot.recipesFor(registry.itemsByName['stick'].id, null, 1, null)[0];
+    if (recipe) {
+      console.log(`[AutoCraft] Crafting sticks...`);
+      try { await bot.craft(recipe, 1, null); } catch (e) {}
+      return;
+    }
+  }
+
+  // 3. Craft Crafting Table if we have planks and no table
+  const tableItem = items.find(i => i.name === 'crafting_table');
+  const tableBlock = bot.findBlock({ matching: registry.blocksByName['crafting_table'].id, maxDistance: 16 });
+  if (planks && planks.count >= 4 && !tableItem && !tableBlock) {
+    const recipe = bot.recipesFor(registry.itemsByName['crafting_table'].id, null, 1, null)[0];
+    if (recipe) {
+      console.log(`[AutoCraft] Crafting crafting table...`);
+      try { await bot.craft(recipe, 1, null); } catch (e) {}
+      return;
+    }
+  }
+
+  // 4. Auto-craft basic tools if missing
+  if (tableBlock) {
+    if (!has('wooden_pickaxe') && !has('stone_pickaxe') && !has('iron_pickaxe')) {
+      const r = bot.recipesFor(registry.itemsByName['wooden_pickaxe'].id, null, 1, tableBlock)[0];
+      if (r) { console.log(`[AutoCraft] Wooden pickaxe...`); try { await bot.craft(r, 1, tableBlock); return; } catch(e){} }
+    }
+    const cobble = items.find(i => i.name === 'cobblestone');
+    if (cobble && cobble.count >= 3 && !has('stone_pickaxe') && !has('iron_pickaxe')) {
+      const r = bot.recipesFor(registry.itemsByName['stone_pickaxe'].id, null, 1, tableBlock)[0];
+      if (r) { console.log(`[AutoCraft] Stone pickaxe...`); try { await bot.craft(r, 1, tableBlock); return; } catch(e){} }
+    }
+    if (cobble && cobble.count >= 2 && !has('stone_sword') && !has('iron_sword')) {
+      const r = bot.recipesFor(registry.itemsByName['stone_sword'].id, null, 1, tableBlock)[0];
+      if (r) { console.log(`[AutoCraft] Stone sword...`); try { await bot.craft(r, 1, tableBlock); return; } catch(e){} }
+    }
+  }
+
+  // 5. Craft Chest if inventory is getting full
+  const usedSlots = items.length;
+  if (usedSlots >= CONFIG.inventoryFullThreshold) {
+    const chest = items.find(i => i.name === 'chest');
+    if (!chest && planks && planks.count >= 8 && tableBlock) {
+      const recipe = bot.recipesFor(registry.itemsByName['chest'].id, null, 1, tableBlock)[0];
+      if (recipe) {
+        console.log(`[AutoCraft] Inventory almost full (${usedSlots} slots), crafting chest...`);
+        try { await bot.craft(recipe, 1, tableBlock); } catch (e) {}
         return;
       }
     }
-    // Trim old messages to prevent context bloat
-    if (graphState.messages.length > CONFIG.maxMessagesRuntime) {
-      graphState.messages = graphState.messages.slice(-CONFIG.maxMessagesRuntime);
-    }
+  }
 
-    // Reset per-cycle action/failure counters
-    graphState.actionCount = 0;
-    graphState.failureCount = 0;
-    graphState.lastFailedTool = '';
-
-    const lastMsg = graphState.messages[graphState.messages.length - 1];
-    if (!lastMsg || lastMsg.role === 'assistant') {
-      graphState.messages.push({
-        role: 'user',
-        content: 'Continue your autonomous survival. Take the next real action immediately.'
-      });
-    }
-
-    const resultState = await runGraphWithBudget(graphState, 'AIBot');
-
-    graphState = resultState;
-    saveMemory(graphState);
-
-    const assistantMessages = resultState.messages.filter(m => m.role === 'assistant');
-    const lastReply = assistantMessages[assistantMessages.length - 1];
-    if (lastReply && lastReply.content && !lastReply.toolCalls) {
-      bot.chat(lastReply.content); // autonomy replies bypass the typing sim for snappiness
-    }
-    const hasFailures = graphState.failureCount > 0;
-    const nextDelay = hasFailures ? 12000 : 6000;
-    scheduleNextAutonomy(nextDelay);
-  } catch (err) {
-    console.error('[Autonomy Loop Error]', err);
-    scheduleNextAutonomy(15000);
-  } finally {
-    isAgentRunning = false;
+  // 6. Local Foraging (if totally bored, grab nearby seeds/logs to be productive)
+  const grass = bot.findBlock({ matching: b => b.name === 'short_grass' || b.name === 'tall_grass', maxDistance: 4 });
+  if (grass) {
+    bot.pathfinder.movements.canDig = true;
+    try { await bot.collectBlock.collect(grass); return; } catch(e){}
   }
 }
 
@@ -466,71 +431,41 @@ async function runGraphWithBudget(state, playerName) {
 function bindBotChat() {
   bot.on('chat', async (username, message) => {
     if (username === bot.username) return;
-    if (isAgentRunning || isFleeing) {
-      console.log(`[Chat] Ignored message from ${username} (agent busy/fleeing).`);
-      return;
-    }
-
+    
     console.log(`[Chat] ${username}: ${message}`);
 
-    // Start a humanized thinking movement loop while the LLM/API is processing
+    // While the LLM is processing the text, just look at the player
+    const playerEntity = bot.players[username]?.entity;
     const apiIdleInterval = setInterval(() => {
       try {
         if (bot.targetDigBlock) return;
-
-        const playerEntity = bot.players[username]?.entity;
         if (playerEntity) {
           bot.lookAt(playerEntity.position.offset(0, 1.6, 0));
         }
-
-        const rand = Math.random();
-        if (rand < 0.25) {
-          bot.setControlState('jump', true);
-          setTimeout(() => bot.setControlState('jump', false), 100);
-        } else if (rand < 0.5) {
-          bot.setControlState('sneak', true);
-          setTimeout(() => {
-            bot.setControlState('sneak', false);
-            setTimeout(() => {
-              bot.setControlState('sneak', true);
-              setTimeout(() => bot.setControlState('sneak', false), 100);
-            }, 100);
-          }, 150);
-        } else if (rand < 0.75) {
-          bot.swingArm('hand');
-        }
       } catch (e) {}
-    }, 1000);
+    }, 1500);
 
     try {
-      isAgentRunning = true;
-      graphState.messages.push({ role: 'user', content: message });
-      graphState.currentGoal = message;
+      const systemPrompt = "You are AIBot, a sharp and efficient Minecraft survivalist. Translate the player's request into a high-level goal using your available tools. If the player is just chatting, just reply. If they give a command, use the appropriate tool and provide a short, witty confirmation reply.";
+      
+      const response = await aiProvider.handleChat({
+        systemPrompt,
+        chatMessage: `The player "${username}" said: "${message}"`
+      });
 
-      graphState.actionCount = 0;
-      graphState.failureCount = 0;
-      graphState.lastFailedTool = '';
-      if (graphState.messages.length > CONFIG.maxMessagesRuntime) {
-        graphState.messages = graphState.messages.slice(-CONFIG.maxMessagesRuntime);
+      if (response.text) {
+        await humanChat(response.text, { force: true });
       }
-
-      const resultState = await runGraphWithBudget(graphState, username);
-
-      graphState = resultState;
-      saveMemory(graphState);
-
-      const assistantMessages = resultState.messages.filter(m => m.role === 'assistant');
-      const lastReply = assistantMessages[assistantMessages.length - 1];
-      if (lastReply && lastReply.content) {
-        // Use humanized (typing-simulated) chat for player-facing replies.
-        await humanChat(lastReply.content, { force: true });
+      
+      if (response.toolCalls && response.toolCalls.length > 0) {
+        const tool = response.toolCalls[0];
+        console.log(`[Chat Parser] Assigned goal: ${tool.name}`);
+        if (engine) engine.setGoal(tool.name, tool.args || {}, username);
       }
-    } catch (error) {
-      console.error('[Agent Graph Error]', error);
-      bot.chat('I experienced a failure running my cognitive state graph.');
+    } catch (err) {
+      console.error('[Chat Parser Error]', err);
     } finally {
       clearInterval(apiIdleInterval);
-      isAgentRunning = false;
     }
   });
 }

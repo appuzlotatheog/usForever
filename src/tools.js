@@ -2,7 +2,6 @@ import pathfinderPkg from 'mineflayer-pathfinder';
 import pkgVec from 'vec3';
 const { goals } = pathfinderPkg;
 const { Vec3 } = pkgVec;
-import { loadMemory, saveMemory } from './memory.js';
 import { withTimeoutKey, withTimeout, sleep } from './util.js';
 import { CONFIG } from './config.js';
 
@@ -226,6 +225,14 @@ export const toolDefinitions = [
       },
       required: ['depth']
     }
+  },
+  {
+    name: 'store_excess_items',
+    description: 'Places a chest (crafts one if you do not have it) and stores non-essential junk items (like dirt, extra cobblestone, rotten flesh, seeds) into it to free up inventory space.',
+    parameters: {
+      type: 'object',
+      properties: {}
+    }
   }
 ];
 
@@ -262,6 +269,32 @@ async function equipBestToolForBlock(bot, block) {
   }
 }
 
+/** Finds a safe solid block nearby with air above it to place a utility block (chest, furnace, table). */
+function findSafePlacementBlock(bot) {
+  const p = bot.entity.position.floored();
+  // Check 8 adjacent spots
+  const offsets = [
+    [1, -1, 0], [-1, -1, 0], [0, -1, 1], [0, -1, -1],
+    [1, 0, 0], [-1, 0, 0], [0, 0, 1], [0, 0, -1]
+  ];
+  for (const [dx, dy, dz] of offsets) {
+    const base = bot.blockAt(p.offset(dx, dy, dz));
+    const space = bot.blockAt(p.offset(dx, dy + 1, dz));
+    // Base must be solid, space above must be air
+    if (base && base.boundingBox === 'block' && space && space.name === 'air') {
+      // Basic bounding box intersection check (bot width 0.6)
+      const botPos = bot.entity.position;
+      const spacePos = space.position;
+      if (Math.abs(botPos.x - (spacePos.x + 0.5)) > 0.8 || Math.abs(botPos.z - (spacePos.z + 0.5)) > 0.8 || (botPos.y >= spacePos.y + 1 || botPos.y + 1.8 <= spacePos.y)) {
+        return base;
+      }
+    }
+  }
+  return null;
+}
+
+
+
 function findTargetPlayer(bot, name) {
   if (!name) return null;
   const lowerName = name.toLowerCase();
@@ -281,15 +314,26 @@ function findTargetPlayer(bot, name) {
  * them. This filters findBlocks results to only blocks that have at least one
  * adjacent air/cave_air face — i.e. actually reachable/exposed.
  */
-function findExposedBlocks(bot, blockId, { maxDistance = 32, count = 4 } = {}) {
-  const candidates = bot.findBlocks({ matching: blockId, maxDistance, count: count * 4 });
+function findExposedBlocks(bot, blockId, { maxDistance = 64, count = 4 } = {}) {
+  const candidates = bot.findBlocks({ matching: blockId, maxDistance, count: count * 8 });
   const exposed = [];
   const faces = [new Vec3(1,0,0), new Vec3(-1,0,0), new Vec3(0,1,0), new Vec3(0,-1,0), new Vec3(0,0,1), new Vec3(0,0,-1)];
   for (const pos of candidates) {
+    const targetBlock = bot.blockAt(pos);
+    if (!targetBlock) continue;
+    
+    // Quick Math: Calculate exact break time
+    const digTime = bot.digTime(targetBlock);
+    // If it takes more than 5s (and isn't obsidian/wood which naturally take long), skip it!
+    if (digTime > 5000 && !targetBlock.name.includes('log') && !targetBlock.name.includes('obsidian')) {
+      continue; 
+    }
+
     const isExposed = faces.some(f => {
       const n = bot.blockAt(pos.plus(f));
-      return n && (n.name === 'air' || n.name === 'cave_air');
+      return n && (n.name === 'air' || n.name === 'cave_air' || n.name === 'water');
     });
+    
     if (isExposed) {
       exposed.push(pos);
       if (exposed.length >= count) break;
@@ -441,24 +485,15 @@ export async function executeTool(bot, toolName, args, requestingPlayer) {
         player = bot.entity;
       }
       const filter = e => {
-        const name = e.name?.toLowerCase();
-        if (!name) return false;
-        const hostileKeywords = [
-          'zombie', 'skeleton', 'creeper', 'spider', 'witch', 'enderman', 'phantom',
-          'drowned', 'husk', 'stray', 'piglin', 'hoglin', 'zoglin', 'pillager',
-          'ravager', 'evoker', 'vex', 'blaze', 'ghast', 'slime', 'magma_cube',
-          'silverfish', 'endermite', 'shulker', 'warden', 'guardian', 'wither', 'dragon'
-        ];
-        const isHostile = hostileKeywords.some(k => name.includes(k));
-        return isHostile && e.position.distanceTo(player.position) < 16;
+        if (!isHostileMob(e.name)) return false;
+        return e.position.distanceTo(player.position) < 16;
       };
       const target = bot.nearestEntity(filter);
       if (target) {
         const weapon = bot.inventory.items().find(i => i.name.endsWith('_sword') || i.name.endsWith('_axe'));
-        if (!weapon) {
-          throw new Error('No sword or axe in inventory to defend with. Craft one first.');
+        if (weapon) {
+          await bot.equip(weapon, 'hand');
         }
-        await bot.equip(weapon, 'hand');
         bot.pvp.attack(target);
         return 'Engaging hostile mob.';
       }
@@ -466,7 +501,20 @@ export async function executeTool(bot, toolName, args, requestingPlayer) {
     }
 
     case 'deposit_into_nearest_chest': {
-      const chestBlock = bot.findBlock({ matching: bot.registry.blocksByName['chest'].id, maxDistance: 32 });
+      let chestBlock = bot.findBlock({ matching: bot.registry.blocksByName['chest'].id, maxDistance: 32 });
+      if (!chestBlock) {
+        const chestItem = bot.inventory.items().find(i => i.name === 'chest');
+        if (chestItem) {
+          const ref = findSafePlacementBlock(bot);
+          if (ref) {
+            await bot.equip(chestItem, 'hand');
+            await bot.lookAt(ref.position.offset(0.5, 1, 0.5));
+            await bot.placeBlock(ref, new Vec3(0, 1, 0));
+            await sleep(500);
+            chestBlock = bot.findBlock({ matching: bot.registry.blocksByName['chest'].id, maxDistance: 16 });
+          }
+        }
+      }
       if (!chestBlock) throw new Error('No chest found nearby.');
       await safeGoto(bot, new goals.GoalGetToBlock(chestBlock.position.x, chestBlock.position.y, chestBlock.position.z));
       const chest = await bot.openContainer(chestBlock);
@@ -543,17 +591,8 @@ export async function executeTool(bot, toolName, args, requestingPlayer) {
         throw new Error(`Target "${args.targetName}" not found nearby.`);
       }
       
-      const hostileKeywords = [
-        'zombie', 'skeleton', 'creeper', 'spider', 'witch', 'enderman', 'phantom',
-        'drowned', 'husk', 'stray', 'piglin', 'hoglin', 'zoglin', 'pillager',
-        'ravager', 'evoker', 'vex', 'blaze', 'ghast', 'slime', 'magma_cube',
-        'silverfish', 'endermite', 'shulker', 'warden', 'guardian', 'wither', 'dragon'
-      ];
-      const isHostile = entity.name && hostileKeywords.some(k => entity.name.toLowerCase().includes(k));
+      const isHostile = isHostileMob(entity.name);
       const weapon = bot.inventory.items().find(i => i.name.endsWith('_sword') || i.name.endsWith('_axe'));
-      if (isHostile && !weapon) {
-        throw new Error(`Cannot attack hostile "${entity.name}" without a weapon. Craft a sword or axe first!`);
-      }
       if (weapon) {
         await bot.equip(weapon, 'hand');
       }
@@ -575,35 +614,22 @@ export async function executeTool(bot, toolName, args, requestingPlayer) {
       if (!input) throw new Error(`You do not have any ${args.inputItem} in your inventory.`);
       if (!fuel) throw new Error(`You do not have any ${args.fuelItem} in your inventory.`);
       
-      let furnaceBlock = bot.findBlock({ matching: registry.blocksByName['furnace'].id, maxDistance: 16 });
-      let furnaceItem = bot.inventory.items().find(i => i.name === 'furnace');
-      
-      if (!furnaceBlock && !furnaceItem) {
-        const cobble = bot.inventory.items().find(i => i.name === 'cobblestone');
-        if (!cobble || cobble.count < 8) {
-          throw new Error('Need at least 8 cobblestone to craft a furnace.');
-        }
-        let tableBlock = bot.findBlock({ matching: registry.blocksByName['crafting_table'].id, maxDistance: 16 });
-        if (!tableBlock) throw new Error('No crafting table nearby to craft a furnace.');
-        const recipe = bot.recipesFor(registry.itemsByName['furnace'].id, null, 1, tableBlock)[0];
-        if (recipe) {
+      let furnaceBlock = bot.findBlock({ matching: registry.blocksByName['furnace'].id, maxDistance: 8 });
+      if (!furnaceBlock) {
+        let furnaceItem = bot.inventory.items().find(i => i.name === 'furnace');
+        if (!furnaceItem) {
+          console.log('[Tools] No furnace. Crafting one...');
+          const tableBlock = bot.findBlock({ matching: registry.blocksByName['crafting_table'].id, maxDistance: 16 });
+          const recipe = bot.recipesFor(registry.itemsByName['furnace'].id, null, 1, tableBlock)[0];
+          if (!recipe) throw new Error('Cannot craft a furnace. You need 8 cobblestone. Call gather_resources for cobblestone first.');
           await bot.craft(recipe, 1, tableBlock);
           furnaceItem = bot.inventory.items().find(i => i.name === 'furnace');
         }
-      }
-      
-      if (!furnaceBlock && furnaceItem) {
-        console.log('[Tools] Moving back and placing furnace...');
-        bot.setControlState('back', true);
-        await new Promise(r => setTimeout(r, 250));
-        bot.setControlState('back', false);
         
-        const referenceBlock = bot.blockAt(bot.entity.position.offset(1, -1, 0).floored());
-        if (referenceBlock) {
-          const targetBlock = bot.blockAt(referenceBlock.position.plus(new Vec3(0, 1, 0)));
-          if (targetBlock && targetBlock.name !== 'air' && targetBlock.name !== 'cave_air' && targetBlock.name !== 'water' && targetBlock.name !== 'lava') {
-            await bot.lookAt(targetBlock.position.offset(0.5, 0.5, 0.5));
-            await bot.dig(targetBlock);
+        if (furnaceItem) {
+          const referenceBlock = findSafePlacementBlock(bot);
+          if (!referenceBlock) {
+            throw new Error('Could not find a solid, open block nearby to place the furnace.');
           }
           await bot.equip(furnaceItem, 'hand');
           await bot.lookAt(referenceBlock.position.offset(0.5, 1, 0.5));
@@ -635,6 +661,61 @@ export async function executeTool(bot, toolName, args, requestingPlayer) {
       }
       furnace.close();
       return `Smelting done for ${countToSmelt} ${args.inputItem} (waited ${waitTime}s${furnace.inputItem() ? ', some left cooking' : ''}).`;
+    }
+
+    case 'store_excess_items': {
+      const registry = bot.registry;
+      
+      // 1. Ensure we have a chest
+      let chestItem = bot.inventory.items().find(i => i.name === 'chest');
+      if (!chestItem) {
+        // craft chest
+        const tableBlock = bot.findBlock({ matching: registry.blocksByName['crafting_table'].id, maxDistance: 16 });
+        const recipe = bot.recipesFor(registry.itemsByName['chest'].id, null, 1, tableBlock)[0];
+        if (!recipe) {
+          throw new Error('Cannot craft a chest. You need 8 planks. Gather wood first.');
+        }
+        await bot.craft(recipe, 1, tableBlock);
+        chestItem = bot.inventory.items().find(i => i.name === 'chest');
+      }
+      
+      if (!chestItem) throw new Error('Failed to craft or find chest in inventory.');
+
+      // 2. Find a place to put it
+      let chestBlock = bot.findBlock({ matching: registry.blocksByName['chest'].id, maxDistance: 16 });
+      if (!chestBlock) {
+        const ref = findSafePlacementBlock(bot);
+        if (ref) {
+          await bot.equip(chestItem, 'hand');
+          await bot.lookAt(ref.position.offset(0.5, 1, 0.5));
+          await bot.placeBlock(ref, new Vec3(0, 1, 0));
+        }
+        await sleep(500);
+        chestBlock = bot.findBlock({ matching: registry.blocksByName['chest'].id, maxDistance: 16 });
+      }
+
+      if (!chestBlock) throw new Error('Could not find a place to put the chest.');
+
+      // 3. Deposit junk
+      await safeGoto(bot, new goals.GoalFollow(chestBlock, 1.5), 'pathfinder');
+      const chestWindow = await bot.openContainer(chestBlock);
+      
+      const junkItems = bot.inventory.items().filter(i => 
+        ['dirt', 'cobblestone', 'rotten_flesh', 'spider_eye', 'bone', 'wheat_seeds', 'gravel', 'andesite', 'diorite', 'granite', 'tuff', 'calcite', 'dandelion', 'poppy', 'seagrass', 'kelp'].includes(i.name)
+      );
+      
+      let deposited = 0;
+      for (const item of junkItems) {
+        // leave some cobble if we want, but storing it all is fine
+        try {
+          await chestWindow.deposit(item.type, null, item.count);
+          deposited++;
+          await sleep(300);
+        } catch (e) {}
+      }
+      
+      await chestWindow.close();
+      return deposited > 0 ? `Placed chest and deposited ${deposited} stacks of junk items.` : `Placed chest, but had no specific junk items to deposit.`;
     }
 
     case 'craft_item': {
@@ -951,7 +1032,7 @@ export async function executeTool(bot, toolName, args, requestingPlayer) {
       let pathError = null;
 
       // Dynamically scale timeout to prevent false timeout triggers on longer travels
-      const timeoutMs = Math.max(8000, dist * 350);
+      const timeoutMs = Math.max(15000, dist * 500); // 500ms per block, min 15s
       const timeout = new Promise((_, reject) => setTimeout(() => reject(new Error('Explore timeout')), timeoutMs));
       try {
         await Promise.race([
@@ -966,28 +1047,14 @@ export async function executeTool(bot, toolName, args, requestingPlayer) {
           return "Exploration interrupted by fleeing.";
         }
 
-        // Dumb recovery walk fallback: walk/sprint/jump in target direction to get unstuck!
-        console.log(`[Tools] Pathfinder failed for explore. Executing dumb recovery walk...`);
-        await bot.lookAt(new Vec3(x, bot.entity.position.y, z), true);
+        console.log(`[Tools] Pathfinder failed for explore. A* could not find a path. Falling back to directional scout...`);
+        await bot.look(angle, 0, true);
         bot.setControlState('forward', true);
         bot.setControlState('sprint', true);
         bot.setControlState('jump', true);
-        await new Promise(r => setTimeout(r, 1800));
+        await sleep(Math.min(timeoutMs, 5000)); // Scout forward for max 5 seconds
         bot.setControlState('forward', false);
         bot.setControlState('sprint', false);
-        bot.setControlState('jump', false);
-      }
-
-      const movedDist = bot.entity.position.distanceTo(startPos);
-      if (movedDist < 2) {
-        // If we still didn't move, try a random direction jump to pop out of holes/cages
-        console.log(`[Tools] Still stuck after explore attempt. Trying emergency escape jump...`);
-        const randomAngle = Math.random() * Math.PI * 2;
-        await bot.look(randomAngle, 0, true);
-        bot.setControlState('forward', true);
-        bot.setControlState('jump', true);
-        await new Promise(r => setTimeout(r, 1200));
-        bot.setControlState('forward', false);
         bot.setControlState('jump', false);
       }
 
@@ -1019,45 +1086,48 @@ export async function executeTool(bot, toolName, args, requestingPlayer) {
 
         if (logBlockIds.length === 0) throw new Error('No wood logs or stems registered in game registry.');
 
-        let blocks = bot.findBlocks({ matching: logBlockIds, maxDistance: 32, count: 3 });
+        let blocks = bot.findBlocks({ matching: logBlockIds, maxDistance: 64, count: 5 });
         if (blocks.length === 0) {
-          // AUTO-EXPLORE FALLBACK: if no trees are in sight, walk 25 blocks in a random direction to search!
-          console.log('[Tools] No trees in sight. Auto-exploring 25 blocks to find wood...');
+          console.log('[Tools] No trees in sight. Executing directional scout...');
           const angle = Math.random() * Math.PI * 2;
-          const x = bot.entity.position.x + Math.cos(angle) * 25;
-          const z = bot.entity.position.z + Math.sin(angle) * 25;
-          try {
-            await Promise.race([
-              bot.pathfinder.goto(new goals.GoalNearXZ(x, z, 3)),
-              new Promise((_, r) => setTimeout(() => r(new Error('Timeout')), 10000))
-            ]);
-          } catch (e) {
-            try { bot.pathfinder.stop(); } catch (_) {}
-            
-            if (bot.isFleeing) {
-              throw new Error("Tree search interrupted by fleeing.");
-            }
+          await bot.look(angle, 0, true);
+          bot.setControlState('forward', true);
+          bot.setControlState('sprint', true);
+          bot.setControlState('jump', true);
 
-            // Dumb walk fallback
-            const yaw = Math.atan2(x - bot.entity.position.x, z - bot.entity.position.z);
-            await bot.look(yaw, 0, true);
-            bot.setControlState('forward', true);
-            bot.setControlState('sprint', true);
-            bot.setControlState('jump', true);
-            await new Promise(r => setTimeout(r, 1800));
-            bot.setControlState('forward', false);
-            bot.setControlState('sprint', false);
-            bot.setControlState('jump', false);
+          for (let step = 0; step < 10; step++) {
+            await sleep(1000);
+            if (bot.isFleeing) break;
+
+            // Re-scan while walking
+            blocks = bot.findBlocks({ matching: logBlockIds, maxDistance: 64, count: 5 });
+            if (blocks.length > 0) {
+              console.log('[Tools] Found trees while scouting!');
+              break;
+            }
           }
-          // Scan again
-          blocks = bot.findBlocks({ matching: logBlockIds, maxDistance: 32, count: 3 });
+
+          bot.setControlState('forward', false);
+          bot.setControlState('sprint', false);
+          bot.setControlState('jump', false);
         }
 
         if (blocks.length === 0) {
-          throw new Error('No logs or stems found nearby, even after auto-exploring to search for trees.');
+          await sleep(2000); // Prevent ultra-fast FSM spam
+          throw new Error('No logs or stems found nearby, even after scouting in a random direction.');
         }
 
-        const targets = blocks.map(pos => bot.blockAt(pos));
+        let targets = blocks.map(pos => bot.blockAt(pos)).filter(Boolean);
+        // Quick Math: calculate breaking times to avoid unbreakable blocks
+        targets = targets.filter(block => {
+          const time = bot.digTime(block);
+          return time < 10000; // Skip if it takes more than 10 seconds to break
+        });
+
+        if (targets.length === 0) {
+           throw new Error('Found trees, but calculating breaking time shows they take too long to mine.');
+        }
+
         if (targets.length > 0) {
           await equipBestToolForBlock(bot, targets[0]);
         }
